@@ -30,7 +30,7 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -114,6 +114,28 @@ def rank_label(rank: int, rank_to_device: dict[int, int] | None = None) -> str:
     if rank_to_device and rank in rank_to_device:
         return f"GPU {rank_to_device[rank]}"
     return f"PP rank {rank}"
+
+
+def format_progress_eta(elapsed_s: float, completed: int, total: int) -> str:
+    if total <= 1:
+        return "n/a"
+    if completed <= 0:
+        return "calculating..."
+    eta_s = (elapsed_s / completed) * (total - completed)
+    return f"{eta_s:.1f}s"
+
+
+def make_rank_progress_logger(rank: int, n_ranks: int) -> Callable[[str], None]:
+    rank_t0 = time.perf_counter()
+
+    def log(stage: str) -> None:
+        elapsed_s = time.perf_counter() - rank_t0
+        print(
+            f"[info] Rank {rank + 1}/{n_ranks} stage: {stage} "
+            f"| rank elapsed {elapsed_s:.1f}s"
+        )
+
+    return log
 
 
 # -----------------------------------------------------------------------------
@@ -604,9 +626,7 @@ def detect_nccl_stream_bubbles(
         return empty_events_df()
 
     sendrecv_df = (
-        nccl_df[
-            (nccl_df["pp_rank"] == rank) & (nccl_df["comm_op"] == "sendrecv")
-        ]
+        nccl_df[nccl_df["comm_op"] == "sendrecv"]
         .sort_values("start_ns")
         .reset_index(drop=True)
         .copy()
@@ -783,7 +803,7 @@ def detect_non_overlapped_comm(
     if nccl_df.empty:
         return empty_events_df()
 
-    comm_rank_df = nccl_df[nccl_df["pp_rank"] == rank].copy()
+    comm_rank_df = nccl_df.copy()
     if not include_sendrecv:
         comm_rank_df = comm_rank_df[comm_rank_df["comm_op"] != "sendrecv"].copy()
     if comm_rank_df.empty:
@@ -828,9 +848,7 @@ def exclude_non_sendrecv_from_bubbles(
     if bubble_df.empty or nccl_df.empty:
         return bubble_df
 
-    non_sendrecv = nccl_df[
-        (nccl_df["pp_rank"] == rank) & (nccl_df["comm_op"] != "sendrecv")
-    ]
+    non_sendrecv = nccl_df[nccl_df["comm_op"] != "sendrecv"]
     subtract_intervals = _merge_intervals(non_sendrecv)
     if not subtract_intervals:
         return bubble_df
@@ -914,6 +932,104 @@ def build_background_intervals(
             rows.append(make_event_row(seg_start, seg_end, kind, label, rank))
 
     return pd.DataFrame(rows) if rows else empty_events_df()
+
+
+def compact_events_for_render(
+    events_df: pd.DataFrame,
+    max_events: int,
+) -> pd.DataFrame:
+    """
+    Reduce the number of rendered intervals by merging nearby intervals within
+    the same rank/kind group. This keeps summary statistics exact while making
+    large interactive HTML outputs tractable.
+    """
+    if max_events <= 0 or len(events_df) <= max_events:
+        return events_df
+
+    grouped = list(events_df.groupby(["pp_rank", "kind"], sort=False))
+    if not grouped:
+        return events_df
+
+    target_per_group = max(1, max_events // len(grouped))
+    compacted_parts: list[pd.DataFrame] = []
+
+    for (_, kind), group_df in grouped:
+        group_df = group_df.sort_values("start_ns").reset_index(drop=True)
+        if len(group_df) <= target_per_group:
+            compacted_parts.append(group_df)
+            continue
+
+        span_ns = float(group_df["end_ns"].max() - group_df["start_ns"].min())
+        merge_gap_ns = max(span_ns / target_per_group, 1_000.0)
+        rows = []
+
+        cur_start = float(group_df.at[0, "start_ns"])
+        cur_end = float(group_df.at[0, "end_ns"])
+        cur_rank = int(group_df.at[0, "pp_rank"])
+        cur_gpu = group_df.at[0, "gpu_device_id"] if "gpu_device_id" in group_df.columns else None
+        cur_layer = group_df.at[0, "layer"] if "layer" in group_df.columns else None
+        cur_label = group_df.at[0, "label"]
+        merged_count = 1
+
+        for row in group_df.iloc[1:].itertuples(index=False):
+            row_start = float(row.start_ns)
+            row_end = float(row.end_ns)
+            if row_start <= cur_end + merge_gap_ns:
+                cur_end = max(cur_end, row_end)
+                merged_count += 1
+                cur_layer = None
+                continue
+
+            duration_us = (cur_end - cur_start) / 1_000.0
+            label = (
+                f"{kind} span {duration_us:.0f} us ({merged_count} merged events)"
+                if merged_count > 1
+                else cur_label
+            )
+            rows.append(
+                {
+                    "start_ns": cur_start,
+                    "end_ns": cur_end,
+                    "duration_us": duration_us,
+                    "kind": kind,
+                    "label": label,
+                    "pp_rank": cur_rank,
+                    "gpu_device_id": cur_gpu,
+                    "layer": cur_layer,
+                }
+            )
+
+            cur_start = row_start
+            cur_end = row_end
+            cur_rank = int(row.pp_rank)
+            cur_gpu = getattr(row, "gpu_device_id", None)
+            cur_layer = getattr(row, "layer", None)
+            cur_label = getattr(row, "label", "")
+            merged_count = 1
+
+        duration_us = (cur_end - cur_start) / 1_000.0
+        final_label = (
+            f"{kind} span {duration_us:.0f} us ({merged_count} merged events)"
+            if merged_count > 1
+            else cur_label
+        )
+        rows.append(
+            {
+                "start_ns": cur_start,
+                "end_ns": cur_end,
+                "duration_us": duration_us,
+                "kind": kind,
+                "label": final_label,
+                "pp_rank": cur_rank,
+                "gpu_device_id": cur_gpu,
+                "layer": cur_layer,
+            }
+        )
+
+        compacted_parts.append(pd.DataFrame(rows, columns=EVENT_COLUMNS))
+
+    compacted_df = pd.concat(compacted_parts, ignore_index=True)
+    return compacted_df.sort_values(["pp_rank", "start_ns", "end_ns"]).reset_index(drop=True)
 
 
 # -----------------------------------------------------------------------------
@@ -1010,21 +1126,30 @@ def synthesize_rank_events(
     bubble_mode: str,
     show_other: bool,
     show_non_overlapped_comm: bool,
+    progress: Optional[Callable[[str], None]] = None,
 ) -> tuple[list[pd.DataFrame], float, float, float]:
     compute = rank_df[rank_df["kind"].isin(COMPUTE_KINDS)]
     total_compute_us = compute["duration_us"].sum()
     rank_parts = [compute]
     total_comm_only_us = 0.0
     total_bubble_us = 0.0
+    rank_nccl_df = nccl_df[nccl_df["pp_rank"] == rank].copy()
+
+    if progress is not None:
+        progress("prepare inputs")
 
     if show_other:
+        if progress is not None:
+            progress("classify other activity")
         other_events = rank_df[rank_df["kind"] == "other"].copy()
         if not other_events.empty:
             other_events["kind"] = "overhead"
             rank_parts.append(other_events)
 
+    if progress is not None:
+        progress("detect communication-only spans")
     comm_only = detect_non_overlapped_comm(
-        nccl_df,
+        rank_nccl_df,
         rank_df,
         rank,
         min_gap_us=min_gap_us,
@@ -1033,24 +1158,27 @@ def synthesize_rank_events(
     if show_non_overlapped_comm and not comm_only.empty:
         rank_parts.append(comm_only)
 
-    idle_gap_bubbles = detect_bubbles(
-        rank_df,
-        min_gap_us=min_gap_us,
-        max_gap_us=max_gap_us,
-    )
-    idle_gap_bubbles = exclude_non_sendrecv_from_bubbles(
-        idle_gap_bubbles,
-        nccl_df,
-        rank,
-        min_gap_us=min_gap_us,
-    )
-    sendrecv_bubbles = detect_nccl_stream_bubbles(
-        nccl_df,
-        rank_df,
-        rank,
-        min_gap_us=min_gap_us,
-        max_gap_us=max_gap_us,
-    )
+    idle_gap_bubbles = empty_events_df()
+    if bubble_mode in {"idle-gap", "auto-combined"}:
+        if progress is not None:
+            progress("detect idle-gap bubbles")
+        idle_gap_bubbles = detect_bubbles(
+            rank_df,
+            min_gap_us=min_gap_us,
+            max_gap_us=max_gap_us,
+        )
+
+    sendrecv_bubbles = empty_events_df()
+    if bubble_mode in {"nccl-sendrecv", "auto-combined"}:
+        if progress is not None:
+            progress("detect NCCL sendrecv bubbles")
+        sendrecv_bubbles = detect_nccl_stream_bubbles(
+            rank_nccl_df,
+            rank_df,
+            rank,
+            min_gap_us=min_gap_us,
+            max_gap_us=max_gap_us,
+        )
 
     if bubble_mode == "nccl-sendrecv":
         bubbles = sendrecv_bubbles
@@ -1059,9 +1187,11 @@ def synthesize_rank_events(
     else:
         bubbles = idle_gap_bubbles
 
+    if progress is not None:
+        progress("filter bubbles against non-sendrecv communication")
     bubbles = exclude_non_sendrecv_from_bubbles(
         bubbles,
-        nccl_df,
+        rank_nccl_df,
         rank,
         min_gap_us=min_gap_us,
     )
@@ -1073,6 +1203,8 @@ def synthesize_rank_events(
         [p for p in rank_parts if not p.empty],
         ignore_index=True,
     )
+    if progress is not None:
+        progress("build background intervals")
     background = build_background_intervals(
         rank_df,
         rendered_rank_df,
@@ -1081,6 +1213,8 @@ def synthesize_rank_events(
     if not background.empty:
         rank_parts.append(background)
 
+    if progress is not None:
+        progress("finalize rank events")
     return rank_parts, float(total_compute_us), float(total_bubble_us), float(total_comm_only_us)
 
 
@@ -1111,12 +1245,7 @@ def build_figure(
     for rank in range(n_ranks):
         elapsed_s = time.perf_counter() - plot_t0
         completed = rank
-        eta_s = (
-            (elapsed_s / completed) * (n_ranks - completed)
-            if completed > 0
-            else None
-        )
-        eta_str = f"{eta_s:.1f}s" if eta_s is not None else "calculating..."
+        eta_str = format_progress_eta(elapsed_s, completed, n_ranks)
         print(
             f"[info] Building plot rank {rank + 1}/{n_ranks} "
             f"| elapsed {elapsed_s:.1f}s | ETA {eta_str}"
@@ -1312,8 +1441,10 @@ def write_html_report(
     total_comm_only_us: float,
     bubble_pct: float,
     comm_only_pct: float,
+    render_event_count: int,
+    source_event_count: int,
 ) -> None:
-    plot_div = fig.to_html(full_html=False, include_plotlyjs=True)
+    plot_div = fig.to_html(full_html=False, include_plotlyjs="cdn")
     summary_html = f"""
 <!DOCTYPE html>
 <html lang="en">
@@ -1390,7 +1521,7 @@ def write_html_report(
 <body>
   <main>
     <h1>{title}</h1>
-    <p>Interactive Plotly chart with an inline JavaScript bundle, plus a static summary that stays visible even if scripting is disabled.</p>
+    <p>Interactive Plotly chart loaded from the Plotly CDN, plus a static summary that stays visible even if scripting is disabled.</p>
     <section class="summary">
       <article class="card">
         <div class="label">Pipeline Stages</div>
@@ -1415,6 +1546,14 @@ def write_html_report(
       <article class="card">
         <div class="label">Bubble Fraction</div>
         <div class="value accent">{bubble_pct:.1f}%</div>
+      </article>
+      <article class="card">
+        <div class="label">Rendered Events</div>
+        <div class="value">{render_event_count:,}</div>
+      </article>
+      <article class="card">
+        <div class="label">Source Events</div>
+        <div class="value">{source_event_count:,}</div>
       </article>
     </section>
     <section class="plot">
@@ -1480,6 +1619,15 @@ def main() -> None:
         help=(
             "Bubble detection mode. 'auto' combines idle-gap bubbles with NCCL "
             "SendRecv bubbles when SendRecv is available; otherwise it uses idle gaps."
+        ),
+    )
+    parser.add_argument(
+        "--max-render-events",
+        type=int,
+        default=120_000,
+        help=(
+            "Maximum number of intervals to send to Plotly/Matplotlib. "
+            "Larger timelines are compacted for rendering only; set to 0 to disable."
         ),
     )
     args = parser.parse_args()
@@ -1558,17 +1706,13 @@ def main() -> None:
     for rank in range(n_ranks):
         elapsed_s = time.perf_counter() - rank_loop_t0
         completed = rank
-        eta_s = (
-            (elapsed_s / completed) * (n_ranks - completed)
-            if completed > 0
-            else None
-        )
-        eta_str = f"{eta_s:.1f}s" if eta_s is not None else "calculating..."
+        eta_str = format_progress_eta(elapsed_s, completed, n_ranks)
         print(
             f"[info] Processing rank {rank + 1}/{n_ranks} "
             f"| elapsed {elapsed_s:.1f}s | ETA {eta_str}"
         )
         rank_df = df[df["pp_rank"] == rank]
+        rank_progress = make_rank_progress_logger(rank, n_ranks)
         rank_parts, rank_compute_us, rank_bubble_us, rank_comm_only_us = synthesize_rank_events(
             rank_df=rank_df,
             nccl_df=nccl_df,
@@ -1578,6 +1722,7 @@ def main() -> None:
             bubble_mode=bubble_mode,
             show_other=args.show_other,
             show_non_overlapped_comm=args.show_non_overlapped_comm,
+            progress=rank_progress,
         )
         total_compute_us += rank_compute_us
         total_bubble_us += rank_bubble_us
@@ -1607,6 +1752,14 @@ def main() -> None:
         f"{'─' * 52}\n"
     )
 
+    source_event_count = len(all_events)
+    render_events = compact_events_for_render(all_events, args.max_render_events)
+    if len(render_events) != source_event_count:
+        print(
+            f"[info] Compacted render events from {source_event_count:,} "
+            f"to {len(render_events):,} for chart output."
+        )
+
     # Chart
     title = (
         f"Pipeline-Parallel Bubbles — {args.profile.name}"
@@ -1614,7 +1767,7 @@ def main() -> None:
     )
     print("[info] Building Plotly figure ...")
     phase_t0 = time.perf_counter()
-    fig = build_figure(all_events, n_ranks, title, bubble_pct, rank_to_device=rank_to_device)
+    fig = build_figure(render_events, n_ranks, title, bubble_pct, rank_to_device=rank_to_device)
     print(f"[info] Plotly figure built in {time.perf_counter() - phase_t0:.1f}s.")
     print("[info] Writing HTML output ...")
     phase_t0 = time.perf_counter()
@@ -1628,6 +1781,8 @@ def main() -> None:
         total_comm_only_us,
         bubble_pct,
         comm_only_pct,
+        len(render_events),
+        source_event_count,
     )
     print(f"[info] HTML write finished in {time.perf_counter() - phase_t0:.1f}s.")
     print(f"[OK] Interactive chart saved -> {out_html}")
@@ -1635,7 +1790,7 @@ def main() -> None:
     print("[info] Building Matplotlib figure ...")
     phase_t0 = time.perf_counter()
     mpl_fig = build_matplotlib_figure(
-        all_events,
+        render_events,
         n_ranks,
         title,
         bubble_pct,
